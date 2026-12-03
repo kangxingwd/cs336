@@ -1,0 +1,7 @@
+b' ' b't'
+b'z' b'e'
+b'x' b't'
+b't' b'o'
+b'to' b'k'
+b'tok' b'e'
+b'toke' b'n'
