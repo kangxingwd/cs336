@@ -4,7 +4,7 @@ import sys
 from typing import BinaryIO
 import regex as re
 import os
-from collections import defaultdict
+from collections import defaultdict, Counter
 import multiprocessing
 import functools
 import time
@@ -25,6 +25,20 @@ def bytes_to_unicode():
 
 B2U = bytes_to_unicode()
 U2B = {v: k for k, v in B2U.items()}
+
+# byte-level BPE 的关键：内部操作的"符号"必须是**字节**而不是字符。
+# 为了保留字符串切分/合并的性能，这里用 latin-1 做 1 byte <-> 1 char 的映射：
+#   "😀".encode("utf-8")            -> b'\xf0\x9f\x98\x80'      (4 bytes)
+#   b'\xf0\x9f\x98\x80'.decode("latin-1") -> '\xf0\x9f\x98\x80' (4 chars，ord 就是字节值)
+# 这样字符串操作语义和字节操作完全等价，且 max() 比较 ord 时顺序也与字节序一致。
+def pretoken_to_seq(piece: str) -> tuple[str, ...]:
+    if piece.isascii():
+        return tuple(piece)          # 快路径：ASCII 下 char == byte
+    return tuple(piece.encode("utf-8").decode("latin-1"))
+
+
+def seq_to_bytes(seq: str) -> bytes:
+    return seq.encode("latin-1")
 
 def read_file(path: str) -> str:
     with open(path, "r", encoding='utf-8') as f:
@@ -68,64 +82,97 @@ def init_vocab(special_tokens: list[str]) -> tuple[dict[int, bytes], dict[bytes,
 
     return id2tok, tok2id
 
-def get_pairs_freqs(word_freqs: dict[tuple[str, ...], int]) -> dict[tuple[str, str], int]:
+def first_get_pairs_freqs(word_freqs: dict[tuple[str, ...], int], 
+                    word_freqs_record: dict[tuple[str, ...], list[tuple[str, str]]],
+                    pairs_freqs: dict[tuple[str, str], int] = None):
     '''
-    统计相邻字符对频次
+    首次统计相邻字符对频次
     '''
 
-    pairs_freqs = defaultdict(int)
+    # 第一次统计，全量扫描
+    if not pairs_freqs:
+        for word, freq in word_freqs.items():
+            if word not in word_freqs_record:
+                word_freqs_record[word] = []
 
-    for word, freq in word_freqs.items():
-        if len(word) < 2:
-            continue
+            if len(word) < 2:
+                continue
+    
+            for i in range(len(word)-1):
+                pair = (word[i], word[i+1])
+                pairs_freqs[pair] += freq
+                word_freqs_record[word].append(pair)
+        return
 
-        for i in range(len(word)-1):
-            pair = (word[i], word[i+1])
-            pairs_freqs[pair] += freq
-
-    return pairs_freqs
-
-def merge_word(pair: tuple[str, str], word_freqs: dict[tuple[str, ...], int]):
+def merge_word(pair: tuple[str, str], 
+               word_freqs: dict[tuple[str, ...], int], 
+               word_freqs_record: dict[tuple[str, ...], list[tuple[str, str]]],
+               pairs_freqs: dict[tuple[str, str], int]):
     '''
-    合并 word_freqs 中的 pair
-
-    word_freqs = {('l', 'o', 'w'): 3, ('n', 'e', 'w'): 2, ('y', 'e', 'a', 'r'): 2}
+    
+    word_freqs = {('l', 'o', 'w'): 3, ('n', 'o', 'w'): 2, ('a', 'l', 'o', 'n'): 2}
+    word_freqs_record = {('l', 'o', 'w'): [('l', 'o'), ('o', 'w')], 
+                            ('n', 'o', 'w'): [('n', 'o'), ('o', 'w')], 
+                            ('a', 'l', 'o', 'n'): [('a', 'l'), ('l', 'o'), ('o', 'n')]}
+    pairs_freqs = {('l', 'o'): 5, ('o', 'w'): 5, ('n', 'o'): 2,  ('a', 'l'): 2, ('o', 'n'): 2}
     pair = ('l', 'o')
 
-    ->
+    1 先找到 word_freqs_record 的 value 包含 pair 的 k v;
+        k1 = ('l', 'o', 'w')  v1 = [('l', 'o'), ('o', 'w')]
+        k2 = ('a', 'l', 'o', 'n')  v2 = [('a', 'l'), ('l', 'o'), ('o', 'n')]
+    2 循环 找到 v 中的 pair 的 左右相邻的 pairL pairR,  pairs_freqs 中对应的 pairL, pairR 减去 word_freqs[word], 如果减到0删除;
+        v1_pairL = none       v1_pairR = ('o', 'w')     
+            pairs_freqs[('o', 'w')] -= word_freqs[('l', 'o', 'w')]
+        v2_pairL = ('a', 'l') v2_pairR = ('o', 'n')     
+            pairs_freqs[('a', 'l')] -= word_freqs[('a', 'l', 'o', 'n')]
+            pairs_freqs[('o', 'n')] -= word_freqs[('a', 'l', 'o', 'n')]
+    
+    3 处理合并
+        k1 = ('l', 'o', 'w'), 按照 pair 合并 k1, 然后加到 word_freqs 中
+        word_freqs[('lo', 'w')] = word_freqs[('l', 'o', 'w')]
+        del word_freqs[('l', 'o', 'w')]
+        del pairs_freqs[('l', 'o')]
 
-    word_freqs = {('lo', 'w'): 3, ('n', 'e', 'w'): 2, ('y', 'e', 'a', 'r'): 2}
-
+        计算 k1 中相邻的 pair 计数， 更新 pairs_freqs
     
     '''
 
-    need_del = []
-    need_add = []
-    for word, freq in word_freqs.items():
-        if len(word) < 2:
+    for word in list(word_freqs_record.keys()):
+        pairs = word_freqs_record[word]
+        if pair not in pairs:
             continue
 
-        if pair[0] not in word or pair[1] not in word:
-            continue
-
+        for _pair in pairs:
+            pairs_freqs[_pair] -= word_freqs[word]
+            if pairs_freqs[_pair] <= 0:
+                del pairs_freqs[_pair]
+        
+        freq = word_freqs[word]
         new_word = []
         i = 0
         word_len = len(word)
         while i < word_len:
             if i < word_len-1 and word[i] == pair[0] and word[i+1] == pair[1]:
-                new_word.append(pair[0] + pair[1])
+                new_word.append(word[i] + word[i+1])
                 i += 2
             else:
                 new_word.append(word[i])
                 i += 1
+        
+        pair_list = []
+        for i in range(len(new_word)-1):
+            _pair = (new_word[i], new_word[i+1])
+            pairs_freqs[_pair] += freq
+            pair_list.append(_pair)
 
-        need_del.append(word)
-        need_add.append((tuple(new_word), freq))
+        word_freqs[tuple(new_word)] += freq
+        word_freqs_record[tuple(new_word)] = pair_list
 
-    for word in need_del:
-        del word_freqs[word]
-    for word, freq in need_add:
-        word_freqs[word] += freq
+        word_freqs.pop(word, None)
+        word_freqs_record.pop(word, None)
+        pairs_freqs.pop(pair, None)
+
+    return
 
 def multi_split(input_str: str, special_tokens: list[str]) -> list[str]:
     '''
@@ -163,15 +210,13 @@ def input_to_word_freqs(input_str: str, special_tokens: list[str]) -> dict[tuple
     word_freqs = defaultdict(int)
     # 每段进行 find PAT
     # PAT： r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
+    # 说明：findall 比 finditer 快约 40%（正则引擎一次产出 list，避免 Python 层逐个创建 match 对象）；
+    # 频次统计的顺序不影响最终 merge 结果（合并的是"频次"，max 的并列比较用的是 pair 本身）
     for sec in input_sec:
-        # 用 re.finditer 
-        for match in PAT.finditer(sec):
-            word = match.group()
-            # word_byte = word.encode('utf-8')
-            # word_byte_seq = tuple(word_byte[i:i+1] for i in range(len(word_byte)))
-            word_seq = tuple(word)
-            # 统计所有单词的频次
-            word_freqs[word_seq] += 1
+        for word, cnt in Counter(PAT.findall(sec)).items():
+            # 注意：必须按字节展开，不能按字符展开，
+            # 否则多字节字符(如 '…' = e2 80 a6)会被当成单个符号，merge 结果和字节级 BPE 不一致
+            word_freqs[pretoken_to_seq(word)] += cnt
 
     return word_freqs
 
@@ -311,30 +356,32 @@ def run_train_bpe(
 
 
     # print(f"初始单词频次: {word_freqs}")
+    pairs_freqs = defaultdict(int)
+    word_freqs_record = dict() # key是和 word_freqs 保持一致的，value是每个 word 会产生的所有pair
 
     train_epoch = vocab_size - min_vocab_size
     for i in range(train_epoch):
         if debug:
             print(f"================= 第 {i} 轮 开始 {time.time()} =======================")
 
-        # 统计相邻字符对子频次
-        pairs = get_pairs_freqs(word_freqs)
-        if not pairs:
+        # 首次统计相邻字符对子频次
+        first_get_pairs_freqs(word_freqs, word_freqs_record, pairs_freqs)
+        if not pairs_freqs:
             break
 
         # 取最高频，有一样的，按照顺序取第一个
-        # best_pair = max(pairs, key=pairs.get)
-        # best_pair, freq = max(pairs.items(), key=lambda x: (x[1], x[0]))
-        best_pair = max(pairs, key=lambda x: (pairs[x], x))
+        # best_pair = max(pairs_freqs, key=pairs_freqs.get)
+        # best_pair, freq = max(pairs_freqs.items(), key=lambda x: (x[1], x[0]))
+        best_pair = max(pairs_freqs, key=lambda x: (pairs_freqs[x], x))
 
         # 添加进 merges 列表
-        merges.append((best_pair[0].encode('utf-8'), best_pair[1].encode('utf-8')))
+        merges.append((seq_to_bytes(best_pair[0]), seq_to_bytes(best_pair[1])))
 
         # 合并 freqs 里的序列， 把所有的 best 合并起来
-        merge_word(best_pair, word_freqs)
+        merge_word(best_pair, word_freqs, word_freqs_record, pairs_freqs)
 
         # 新增这个合并得到的子词到 vocab、分配新 id
-        id2tok[len(id2tok)] = (best_pair[0] + best_pair[1]).encode('utf-8')
+        id2tok[len(id2tok)] = seq_to_bytes(best_pair[0] + best_pair[1])
 
         if debug:
             print(f"================= 第 {i} 轮 结束 {time.time()} ========================")
@@ -390,10 +437,11 @@ def test_TinyStoriesV2_GPT4():
     example_path = os.path.join(project_root, 'tests', "fixtures", "tinystories_sample_5M.txt")
     train_path = os.path.join(project_root, 'data', "TinyStoriesV2-GPT4-train.txt")
     valid_path = os.path.join(project_root, 'data', "TinyStoriesV2-GPT4-valid.txt")
-    test_path = example_path
-    test_tag = "tinystories_sample_5M"
+    test_path = train_path
+    test_tag = "TinyStoriesV2-GPT4-train"
     print(f"test_path: {test_path}")
-    vocab_size = 500
+    # vocab_size = 500
+    vocab_size = 10000
     specials = ["<|endoftext|>"]
 
     begin_time = time.time()
@@ -426,6 +474,15 @@ def test_TinyStoriesV2_GPT4():
     merges_path = os.path.join(project_root, "out", f"{test_tag}_merges.txt")
     save_merges(merges, merges_path)
 
+def cPro_call(func: callable):
+    import cProfile, pstats
+    profiler = cProfile.Profile()
+    profiler.runcall(func)
+    profiler.dump_stats("bpe.prof")
+    stats = pstats.Stats("bpe.prof")
+    stats.sort_stats(pstats.SortKey.TIME) # 按tottime排序，看自身热点
+    stats.print_stats(30)   
+
 if __name__ == "__main__":
     '''
     BPE 训练
@@ -442,10 +499,11 @@ if __name__ == "__main__":
 
     '''
 
-    test_1()
+    # test_1()
+    # cPro_call(test_1)
 
     # test_TinyStoriesV2_GPT4()
-
+    cPro_call(test_TinyStoriesV2_GPT4)
 
     # import cProfile, pstats
     # profiler = cProfile.Profile()

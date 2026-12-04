@@ -59,7 +59,7 @@ uv run pytest
 # 单独测试
 uv run pytest tests/test_train_bpe.py -x -vv
 uv run pytest tests/test_train_bpe.py::test_train_bpe_speed
-
+uv run pytest tests/test_train_bpe.py::test_train_bpe_special_tokens
 
 # 
 uv run cs336_basics\bpe.py

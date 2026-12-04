@@ -1,0 +1,39 @@
+训练耗时: 596.77 秒
+Fri Dec  4 18:29:39 2026    bpe.prof
+
+         373778391 function calls (373777996 primitive calls) in 596.789 seconds
+
+   Ordered by: internal time
+   List reduced from 583 to 30 due to restriction <30>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+     9743  342.919    0.035  343.494    0.035 D:\code\llm\kt33\1-basics\cs336_basics\bpe.py:107(merge_word)
+    38/26   84.521    2.224    0.000    0.000 {built-in method _winapi.WaitForMultipleObjects}
+369218707   83.712    0.000   83.712    0.000 D:\code\llm\kt33\1-basics\cs336_basics\bpe.py:375(<lambda>)
+     9864   81.905    0.008  165.617    0.017 {built-in method builtins.max}
+    29236    2.150    0.000    2.150    0.000 {built-in method builtins.print}
+        1    0.384    0.384  596.732  596.732 D:\code\llm\kt33\1-basics\cs336_basics\bpe.py:293(run_train_bpe)
+  2827296    0.346    0.000    0.346    0.000 {method 'append' of 'list' objects}
+     9743    0.261    0.000    0.308    0.000 D:\code\llm\kt33\1-basics\cs336_basics\bpe.py:85(first_get_pairs_freqs)
+   833380    0.181    0.000    0.181    0.000 {method 'pop' of 'dict' objects}
+686493/686453    0.102    0.000    0.102    0.000 {built-in method builtins.len}
+    29230    0.054    0.000    0.054    0.000 {method 'encode' of 'str' objects}
+        1    0.036    0.036  596.789  596.789 D:\code\llm\kt33\1-basics\cs336_basics\bpe.py:432(test_TinyStoriesV2_GPT4)
+        7    0.034    0.005    0.034    0.005 {built-in method _pickle.loads}
+    29229    0.030    0.000    0.084    0.000 D:\code\llm\kt33\1-basics\cs336_basics\bpe.py:40(seq_to_bytes)
+        4    0.026    0.006    0.026    0.006 {built-in method _winapi.CreateProcess}
+    19489    0.018    0.000    0.018    0.000 {built-in method time.time}
+       72    0.016    0.000    0.016    0.000 {built-in method _winapi.WaitForSingleObject}
+      118    0.013    0.000    0.013    0.000 {built-in method nt.stat}
+       21    0.013    0.001    0.013    0.001 {built-in method _io.open_code}
+        5    0.010    0.002    0.156    0.031 C:\Users\kangxing\AppData\Roaming\uv\python\cpython-3.12-windows-x86_64-none\Lib\multiprocessing\connection.py:246(recv)
+     9772    0.008    0.000    0.008    0.000 {method 'keys' of 'dict' objects}
+        1    0.006    0.006    0.011    0.011 D:\code\llm\kt33\1-basics\cs336_basics\bpe.py:60(save_merges)
+    19745    0.005    0.000    0.005    0.000 {method 'write' of '_io.TextIOWrapper' objects}
+        1    0.005    0.005    0.010    0.010 D:\code\llm\kt33\1-basics\cs336_basics\bpe.py:47(save_vocab)
+    29486    0.003    0.000    0.003    0.000 {method 'decode' of 'bytes' objects}
+        4    0.003    0.001    0.003    0.001 {built-in method _imp.create_dynamic}
+       21    0.003    0.000    0.003    0.000 {built-in method marshal.loads}
+      333    0.001    0.000    0.002    0.000 <frozen importlib._bootstrap_external>:96(_path_join)
+       24    0.001    0.000    0.001    0.000 {method 'read' of '_io.BufferedReader' objects}
+       11    0.001    0.000    0.001    0.000 {method 'write' of '_io.BytesIO' objects}
