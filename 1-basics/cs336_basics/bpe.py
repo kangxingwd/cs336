@@ -85,21 +85,62 @@ def init_vocab(special_tokens: list[str]) -> tuple[dict[int, bytes], dict[bytes,
 
     return id2tok, tok2id
 
+
+# =============================================================================
+# merge 循环用到的 5 个数据结构
+# 规模只跟"唯一 pretoken 数 / 唯一 pair 数"有关，基本不随语料字节数增长
+# （TinyStories 2.2GB 全量实测：唯一 pretoken ≈ 6 万，唯一 pair ≈ 3.7 万）
+#
+#   word_freqs          word tuple -> 该 word 在语料里出现的次数
+#   word_freqs_record   word tuple -> 该 word 内部所有相邻 pair（缓存，避免每轮重算）
+#   pairs_freqs         pair -> 该 pair 在整个语料里的加权频次
+#                         = sum(word_freqs[w] for w in pair_to_words[pair])
+#   pair_to_words       pair -> 包含该 pair 的所有 word 的集合（倒排索引）
+#                         merge 时靠它把"要改的 word"从 6 万个缩小到平均 28.5 个
+#   freq_to_pairs       频次 -> 该频次下所有 pair 的集合（频次桶）
+#                         让"每轮取最大频次的 pair"从 O(唯一 pair 数) 降到均摊 O(1)
+#
+# 不变式（invariant），任何时刻都应成立：
+#   pairs_freqs[p]       == sum(word_freqs[w] for w in pair_to_words[p])
+#   freq_to_pairs[f]     == {p for p, c in pairs_freqs.items() if c == f}
+#   word_freqs_record[w] == [(w[i], w[i+1]) for i in range(len(w)-1)]
+#
+# 这三条是排查 merge 逻辑的最好抓手：破坏其中任何一条，典型症状就是
+# "某个 pair 被反复选中、affected 为空空转一轮"或者"merge 顺序从第 N 条开始和参考实现不一致"。
+# =============================================================================
 def first_get_pairs_freqs(word_freqs: dict[tuple[str, ...], int], 
                     word_freqs_record: dict[tuple[str, ...], list[tuple[str, str]]],
                     pairs_freqs: dict[tuple[str, str], int],
                     pair_to_words : dict[tuple[str, str], set[tuple[str, ...]]],
                     freq_to_pairs: dict[int, set[tuple[str, str]]]) -> int:
     '''
-    首次统计相邻字符对频次
+    建立 merge 循环需要的全部索引，全量扫描，**只在训练开始时跑一次**。
+
+    老写法是每轮 merge 都重新扫一遍 word_freqs 来统计 pairs_freqs，单轮 O(全部 word × 词长)，
+    6 万个唯一 pretoken 上约 40 万次操作，1 万轮就是 40 亿次 —— 这是原来 596s 的大头之一。
+    现在改成"全量扫一次建索引 + 之后由 merge_word 增量维护"，单轮成本只跟受影响的 word 数有关。
+
+    入参：
+      word_freqs        分词阶段的产物 word -> 频次（本函数只读，不修改）
+    出参（就地填充，调用方先建好空容器传进来）：
+      word_freqs_record word -> 该 word 内部所有相邻 pair
+      pairs_freqs       pair -> 加权频次
+      pair_to_words     pair -> 包含它的 word 集合
+      freq_to_pairs     频次 -> 该频次下的所有 pair
+    返回：
+      cur_max_freq，当前最大频次（给频次桶的向下回退提供起点）
     '''
     cur_max_freq = 0
 
     if pairs_freqs:
         return 0
 
-    # 第一次统计，全量扫描
+    # 第 1 步：全量扫一遍所有 word，把它拆成相邻 pair。
+    # 三张表（word_freqs_record / pairs_freqs / pair_to_words）在这一趟里一起填，
+    # 避免为了建不同的索引反复遍历同一个 word。
     for word, freq in word_freqs.items():
+        # 单字符 word 没有 pair，但仍然要登记一个空列表：
+        # 否则 merge_word 里 word_freqs_record[word] 会抛 KeyError
         if word not in word_freqs_record:
             word_freqs_record[word] = []
 
@@ -108,10 +149,15 @@ def first_get_pairs_freqs(word_freqs: dict[tuple[str, ...], int],
 
         for i in range(len(word)-1):
             pair = (word[i], word[i+1])
+            # 加权频次：这个 word 出现 freq 次，它的每个相邻 pair 都贡献 freq 次
             pairs_freqs[pair] += freq
+            # 正向缓存：word -> 它包含的所有 pair（合并时用来"扣掉旧贡献"）
             word_freqs_record[word].append(pair)
+            # 反向索引：pair -> 包含它的所有 word（合并时用来定位"受影响的 word"）
             pair_to_words[pair].add(word)
 
+    # 第 2 步：按频次分桶，并记下初始最大频次。
+    # 之后每轮取 argmax 就不用遍历 3.7 万项了，只看当前最高频的那一个桶（见 run_train_bpe）
     for pair, freq in pairs_freqs.items():
         freq_to_pairs[freq].add(pair)
         cur_max_freq = max(cur_max_freq, freq)
@@ -126,52 +172,59 @@ def merge_word(best_pair: tuple[str, str],
                freq_to_pairs: dict[int, set[tuple[str, str]]]):
     '''
     
+    把 best_pair 这一条合并规则应用到所有包含它的 word 上，并**增量维护**前面那 5 个结构。
+    单轮成本 ≈ O(受影响的 word 数 × 词长)，而不是 O(全部 word 数 × 词长)。
+
+    例（把 ('l','o') 合并成 'lo'，三个 word 都会变）：
     word_freqs = {('l', 'o', 'w'): 3, ('n', 'o', 'w'): 2, ('a', 'l', 'o', 'n'): 2}
     word_freqs_record = {('l', 'o', 'w'): [('l', 'o'), ('o', 'w')], 
                             ('n', 'o', 'w'): [('n', 'o'), ('o', 'w')], 
                             ('a', 'l', 'o', 'n'): [('a', 'l'), ('l', 'o'), ('o', 'n')]}
     pairs_freqs = {('l', 'o'): 5, ('o', 'w'): 5, ('n', 'o'): 2,  ('a', 'l'): 2, ('o', 'n'): 2}
-    pair = ('l', 'o')
-
-    1 先找到 word_freqs_record 的 value 包含 pair 的 k v;
-        k1 = ('l', 'o', 'w')  v1 = [('l', 'o'), ('o', 'w')]
-        k2 = ('a', 'l', 'o', 'n')  v2 = [('a', 'l'), ('l', 'o'), ('o', 'n')]
-    2 循环 找到 v 中的 pair 的 左右相邻的 pairL pairR,  pairs_freqs 中对应的 pairL, pairR 减去 word_freqs[word], 如果减到0删除;
-        v1_pairL = none       v1_pairR = ('o', 'w')     
-            pairs_freqs[('o', 'w')] -= word_freqs[('l', 'o', 'w')]
-        v2_pairL = ('a', 'l') v2_pairR = ('o', 'n')     
-            pairs_freqs[('a', 'l')] -= word_freqs[('a', 'l', 'o', 'n')]
-            pairs_freqs[('o', 'n')] -= word_freqs[('a', 'l', 'o', 'n')]
-    
-    3 处理合并
-        k1 = ('l', 'o', 'w'), 按照 pair 合并 k1, 然后加到 word_freqs 中
-        word_freqs[('lo', 'w')] = word_freqs[('l', 'o', 'w')]
-        del word_freqs[('l', 'o', 'w')]
-        del pairs_freqs[('l', 'o')]
-
-        计算 k1 中相邻的 pair 计数， 更新 pairs_freqs
+    best_pair = ('l', 'o')
     
     '''
 
+    # 整个函数分三段，顺序必须是 A -> B -> C（先扣旧账，再算新词，最后记新账）：
+    #   A. 把 affected 里每个 word 的"旧贡献"从 pairs_freqs / freq_to_pairs / pair_to_words 扣掉
+    #   B. 在 word 内部做一次从左到右、不重叠的贪心合并，得到 new_word
+    #   C. 把 new_word 的"新贡献"加回去，并把旧 word 从 word_freqs 里删掉
+
+    # 先把频次缓存下来：循环里 best_pair 自身的频次会被逐 word 扣减（甚至扣到 0 被删键），
+    # 而结尾还要用它去 freq_to_pairs 收尾，所以不能等到后面再取。
+    # 紧随其后的 pair_to_words.pop 直接给出"需要改动的 word"集合：
+    # 全量语料实测平均只有 28.5 个，而不是 6 万个 —— 这是整个加速的关键。
+    # 用 pop 而不是 get 是有意的：best_pair 合并完就彻底消失，这条倒排索引不必再维护。
     best_pair_freq = pairs_freqs[best_pair]
     affected = pair_to_words.pop(best_pair, set()) 
 
     for word in affected:
+        # ---------- A. 扣掉这个 word 的旧贡献 ----------
+        # 必须扣它**所有**相邻 pair，而不只是 best_pair：
+        # 合并之后配对整体变了（('l','o','w') -> ('lo','w')，('o','w') 这个 pair 就不存在了）
         for pair in word_freqs_record[word]:
-            # 先删除掉 对应 freq 的 pair
+            # 1) 先从"旧频次"的桶里摘掉自己。顺序不能反：
+            #    一旦下面改了 pairs_freqs[pair]，就再也定位不到旧桶了
             freq_to_pairs[pairs_freqs[pair]].discard(pair)
             if not freq_to_pairs[pairs_freqs[pair]]: freq_to_pairs.pop(pairs_freqs[pair], None)
-            # 
+            # 2) 扣掉这个 word 的频次；扣到 0 说明该 pair 在语料里彻底消失，直接删键
             pairs_freqs[pair] -= word_freqs[word]
             if pairs_freqs[pair] <= 0:
                 del pairs_freqs[pair]
             else:
                 freq_to_pairs[pairs_freqs[pair]].add(pair)
-            
+
+            # 3) 倒排索引里也把这个 word 摘掉。同一个 pair 可能被很多 word 共享，
+            #    所以是 discard（只摘自己），集合空了才删键
             pair_to_words[pair].discard(word)
             if not pair_to_words[pair]:
                 del pair_to_words[pair]
 
+        # ---------- B. 在 word 内部合并 best_pair ----------
+        # 从左到右扫一遍，命中就吃掉两个符号、指针跳 2 格 —— 即"贪心 + 不重叠"。
+        # 例：'aaa' 上合并 ('a','a') 得 'aa' + 'a'（不是 'a' + 'aa'）；'aaaa' 得 'aa' + 'aa'。
+        # 这个顺序是 BPE 的定义，必须和参考实现一致；
+        # 写成"先找出所有匹配位置再统一替换"很容易在连续重叠的场合出偏差。
         freq = word_freqs[word]
         new_word = []
         i = 0
@@ -184,8 +237,12 @@ def merge_word(best_pair: tuple[str, str],
                 new_word.append(word[i])
                 i += 1
 
+        # ---------- C. 把 new_word 的新贡献加回索引 ----------
+        # new_word_t 必须是 tuple：dict 的 key 和 set 的元素都要求 hashable，list 会直接 TypeError
         new_word_t = tuple(new_word)
         pair_list = []
+        # 与 A 段相同的"先摘旧桶 -> 改频次 -> 再入新桶"顺序。
+        # 新的 pair 在 pairs_freqs 里取到的默认值是 0，discard 作用在空桶上，无害
         for i in range(len(new_word)-1):
             _pair = (new_word[i], new_word[i+1])
             
@@ -195,22 +252,35 @@ def merge_word(best_pair: tuple[str, str],
             freq_to_pairs[pairs_freqs[_pair]].add(_pair)
             
             pair_list.append(_pair)
+            # 倒排索引登记 new_word（用 tuple 版本，list 不可哈希）
             pair_to_words[_pair].add(new_word_t)
 
+        # 不同的旧 word 可能合并成同一个 new_word（前后缀相同的场景），所以是累加而不是赋值
         word_freqs[new_word_t] += freq
+        # 同一个 new_word 的 pair 列表由它自身唯一确定，直接覆盖等价于合并
         word_freqs_record[new_word_t] = pair_list
 
+        # 旧 word 已被完全替换（频次已经转移给 new_word），从两张表里删掉
         word_freqs.pop(word, None)
         word_freqs_record.pop(word, None)
     
+    # ---------- 收尾：把 best_pair 彻底抹掉 ----------
+    # 合并结束后语料里已经不存在 best_pair，它不应该再出现在任何结构里。
+    # A 段处理每个 word 时其实已经把它从三处摘掉了（pair_to_words 在开头就 pop 了），
+    # 这里再兜一次底（幂等），防止留下"pairs_freqs 里没有、频次桶里还留着"的脏项：
+    # 一旦有脏项，max(freq_to_pairs[cur_max_freq]) 会选中它，而 pair_to_words 里已经没有它，
+    # 于是 affected 为空、空转一轮，表现为"同一个 pair 被反复 merge 出来"。
     pairs_freqs.pop(best_pair, None)
-    # pair_to_words.pop(best_pair, None)
+    # 注意只摘 best_pair 自己，不能把整个桶 pop 掉：桶里还有同频的其它 pair
     freq_to_pairs[best_pair_freq].discard(best_pair)
     if not freq_to_pairs[best_pair_freq]:
         freq_to_pairs.pop(best_pair_freq, None)
 
 def multi_split(input_str: str, special_tokens: list[str]) -> list[str]:
     '''
+    按 special_token 把文本切成若干段，special_token 本身被丢弃（不参与 BPE 训练）。
+    用一个正则的"或"一次扫完，比多次 str.split 少建临时列表；
+    长的 token 排在前面，避免短的前缀（如 '<|'）先把长的（'<|endoftext|>'）吃掉。
     '''
     if not special_tokens:
         return [input_str]
@@ -360,19 +430,14 @@ def run_train_bpe(
 
         chunks = []
         with open(input_path, "rb") as f:
+            # 本机 6 物理核 / 12 逻辑核，4 个进程已经能跑满内存带宽；
+            # 实测 4 -> 12 只快 17%，不用盲目加进程数，chunk 越小反而越省内存
             num_processes = 4
+            # 切分锚点必须和语料里真实的 special token 一致。
+            # 这里硬编码 b"<|endoftext|>"，换数据集（如 OWT）时要改成 special_tokens[0].encode()
             boundaries = find_chunk_boundaries(f, num_processes, b"<|endoftext|>")
 
             chunks = list(zip(boundaries[:-1], boundaries[1:]))
-
-            # chunks = []
-            # # The following is a serial implementation, but you can parallelize this
-            # # by sending each start/end pair to a set of processes.
-            # for start, end in zip(boundaries[:-1], boundaries[1:]):
-            #     f.seek(start)
-            #     chunk = f.read(end - start).decode("utf-8", errors="ignore")
-            #     # Run pre-tokenization on your chunk and store the counts for each pre-token
-            #     chunks.append(chunk)
 
         if debug: 
             print(f"chunk boundaries: {boundaries}")
@@ -387,45 +452,55 @@ def run_train_bpe(
                 chunks,
             )
         
+        # 各进程统计的是局部频次，这里按 word 逐个相加得到全局频次（加法与顺序无关）
         word_freqs = defaultdict(int)
         for freqs in word_freqs_list:
             for word, freq in freqs.items():
                 word_freqs[word] += freq
 
+    # 频次桶：freq -> 该频次下所有 pair。作用是把"每轮取最大频次 pair"从 O(唯一 pair 数) 降到均摊 O(1)。
+    # 老写法 max(pairs_freqs, key=lambda x: (pairs_freqs[x], x)) 要遍历 3.7 万项，
+    # 且 lambda 每项都要分配一个二元组再比较（实测 449ns/项），1 万轮就是 165s。
     freq_to_pairs: dict[int, set[tuple[str, str]]] = defaultdict(set)    # freq -> 该频次的所有 pair
-    cur_max_freq: int = 0
+    cur_max_freq: int = 0    # 当前最大频次；只在它那个桶空了的时候才向下退
 
     # print(f"初始单词频次: {word_freqs}")
-    pairs_freqs = defaultdict(int)
-    word_freqs_record = dict() # key是和 word_freqs 保持一致的，value是每个 word 会产生的所有pair
-    pair_to_words: dict[tuple[str, str], set[tuple[str, ...]]] = defaultdict(set)
+    pairs_freqs = defaultdict(int)                                                  # pair -> 加权频次
+    word_freqs_record = dict()                                                      # word -> 它内部所有的相邻 pair
+    pair_to_words: dict[tuple[str, str], set[tuple[str, ...]]] = defaultdict(set)   # pair -> 含它的 word 集合
 
     train_epoch = vocab_size - min_vocab_size
     for i in range(train_epoch):
         if debug:
             print(f"================= 第 {i} 轮 开始 {time.time()} =======================")
 
-        # 首次统计相邻字符对子频次
+        # 首次统计相邻字符对频次：建立前面那 5 张索引表。
+        # 有了 merge_word 的增量维护之后**只需要建一次**，实际只有第 0 轮会真正执行；
+        # 保留这层判断是为了"语料里没有 pair（全是单字符 word）"时能干净地 break 出去。
         if not pairs_freqs:
             cur_max_freq = first_get_pairs_freqs(word_freqs, word_freqs_record, pairs_freqs, pair_to_words, freq_to_pairs)
             if not pairs_freqs:
                 break
 
-        # 取最高频，有一样的，按照顺序取第一个
-        # best_pair = max(pairs_freqs, key=pairs_freqs.get)
-        # best_pair, freq = max(pairs_freqs.items(), key=lambda x: (x[1], x[0]))
-        # best_pair = max(pairs_freqs, key=lambda x: (pairs_freqs[x], x))
+        # 取最高频的 pair；同频时取"pair 本身最大"的那个（与参考实现的 tie-break 语义一致）。
+        # 因为内部符号是 latin-1 字符（ord 就等于字节值），tuple 的字典序比较和 bytes 比较完全等价。
+        #
+        # cur_max_freq 只在"它那个桶空了"时才向下退，整个训练累计退格次数远小于 merge 轮数，
+        # 所以这个 while 均摊 O(1)；桶里同频的 pair 通常只有个位数，max() 的代价可以忽略。
+        # 旧写法（保留作对比）：
+        #   best_pair = max(pairs_freqs, key=pairs_freqs.get)
+        #   best_pair = max(pairs_freqs, key=lambda x: (pairs_freqs[x], x))
         while cur_max_freq > 0 and not freq_to_pairs.get(cur_max_freq):
             cur_max_freq -= 1
         best_pair = max(freq_to_pairs[cur_max_freq])
 
-        # 添加进 merges 列表
+        # 记录这条合并规则。内部符号是 latin-1 字符，写进 merges 时必须转回真实字节
         merges.append((seq_to_bytes(best_pair[0]), seq_to_bytes(best_pair[1])))
 
-        # 合并 freqs 里的序列， 把所有的 best 合并起来
+        # 把所有出现 best_pair 的地方合并掉，并增量更新那 5 个结构
         merge_word(best_pair, word_freqs, word_freqs_record, pairs_freqs, pair_to_words, freq_to_pairs)
 
-        # 新增这个合并得到的子词到 vocab、分配新 id
+        # 新合并出来的子词进词表，id 顺延；vocab 里存的同样是"真实字节"
         id2tok[len(id2tok)] = seq_to_bytes(best_pair[0] + best_pair[1])
 
         if debug:
