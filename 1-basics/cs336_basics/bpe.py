@@ -437,7 +437,7 @@ def run_train_bpe(
             num_processes = 4
             # 切分锚点必须和语料里真实的 special token 一致。
             # 这里硬编码 b"<|endoftext|>"，换数据集（如 OWT）时要改成 special_tokens[0].encode()
-            boundaries = find_chunk_boundaries(f, num_processes, b"<|endoftext|>")
+            boundaries = find_chunk_boundaries(f, num_processes, special_tokens[0].encode())
 
             chunks = list(zip(boundaries[:-1], boundaries[1:]))
 
@@ -573,7 +573,7 @@ def test_TinyStoriesV2_GPT4():
             "special_tokens": ["<|endoftext|>"],
         }
     }
-    test_tag = "TinyStoriesV2_GPT4_train"
+    test_tag = "TinyStoriesV2_GPT4_valid"
 
     data = test_data[test_tag]
     test_path = data["input_path"]
