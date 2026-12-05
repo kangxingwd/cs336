@@ -27,6 +27,12 @@ def bytes_to_unicode():
 B2U = bytes_to_unicode()
 U2B = {v: k for k, v in B2U.items()}
 
+def enc(tok: bytes) -> str:
+    return "".join(B2U[b] for b in tok)
+
+def dec(s: str) -> bytes:
+    return bytes(U2B[c] for c in s)
+
 # byte-level BPE 的关键：内部操作的"符号"必须是**字节**而不是字符。
 # 为了保留字符串切分/合并的性能，这里用 latin-1 做 1 byte <-> 1 char 的映射：
 #   "😀".encode("utf-8")            -> b'\xf0\x9f\x98\x80'      (4 bytes)
@@ -54,17 +60,13 @@ def save_vocab(vocab: dict[int, bytes], path: str):
     #         f.write(line)
 
     with open(path, "w", encoding="utf-8") as f:
-        f.write("{\n")
-        for tid, tok_bytes in vocab.items():
-            line = f'  "{tok_bytes.decode('utf-8', 'ignore')}": {tid},\n'
-            f.write(line)
-        f.write("}\n")
-
+        for tid, tok_byte in vocab.items():
+            f.write(f"{tid}\t{enc(tok_byte)}\n")
+ 
 def save_merges(merges: list[tuple[bytes, bytes]], path: str):
     with open(path, "w", encoding="utf-8") as f:
-        for m in merges:
-            line = f"{m[0].decode('utf-8', 'ignore')} {m[1].decode('utf-8', 'ignore')}\n"
-            f.write(line)
+        for a, b in merges:
+            f.write(f"{enc(a)}\t{enc(b)}\n")
 
 def init_vocab(special_tokens: list[str]) -> tuple[dict[int, bytes], dict[bytes, int]]:
     id2tok: dict[int, bytes] = {}
@@ -554,23 +556,39 @@ def test_TinyStoriesV2_GPT4():
     project_root = os.path.dirname(current_dir)
     print(f"\n################### project_root: {project_root}")
 
-    example_path = os.path.join(project_root, 'tests', "fixtures", "tinystories_sample_5M.txt")
-    train_path = os.path.join(project_root, 'data', "TinyStoriesV2-GPT4-train.txt")
-    valid_path = os.path.join(project_root, 'data', "TinyStoriesV2-GPT4-valid.txt")
-    test_path = train_path
-    test_tag = "TinyStoriesV2-GPT4-train"
-    print(f"test_path: {test_path}")
-    # vocab_size = 500
-    vocab_size = 10000
-    specials = ["<|endoftext|>"]
+    test_data = {
+        "tinystories_sample_5M": {
+            "input_path": os.path.join(project_root, 'tests', "fixtures", "tinystories_sample_5M.txt"),
+            "vocab_size": 300,
+            "special_tokens": ["<|endoftext|>"],
+        },
+        "TinyStoriesV2_GPT4_valid": {
+            "input_path": os.path.join(project_root, 'data', "TinyStoriesV2-GPT4-valid.txt"),
+            "vocab_size": 300,
+            "special_tokens": ["<|endoftext|>"],
+        },
+        "TinyStoriesV2_GPT4_train": {
+            "input_path": os.path.join(project_root, 'data', "TinyStoriesV2-GPT4-train.txt"),
+            "vocab_size": 10000,
+            "special_tokens": ["<|endoftext|>"],
+        }
+    }
+    test_tag = "TinyStoriesV2_GPT4_train"
+
+    data = test_data[test_tag]
+    test_path = data["input_path"]
+    test_vocab_size = data["vocab_size"]
+    test_special_tokens = data["special_tokens"]
+
+    print(f"test_data: {data}")
 
     begin_time = time.time()
-    print(f"开始训练 BPE, vocab_size={vocab_size}, special_tokens={specials} start_time: {time.time()}...")
+    print(f"开始训练 BPE, vocab_size={test_vocab_size}, special_tokens={test_special_tokens} start_time: {time.time()}...")
 
     vocab, merges = run_train_bpe(
         input_path=test_path,
-        vocab_size=vocab_size,
-        special_tokens=specials,
+        vocab_size=test_vocab_size,
+        special_tokens=test_special_tokens,
         debug=True,
     )
 
