@@ -65,5 +65,10 @@ uv run pytest tests/test_train_bpe.py::test_train_bpe_special_tokens
 uv run cs336_basics\bpe.py
 uv run  -m cProfile -s cumtime cs336_basics\bpe.py > bpe.prof
 
+uv run cs336_basics\tokenizer.py
+uv run pytest tests/test_tokenizer.py -x -vv
+
+
+
 ```
 
